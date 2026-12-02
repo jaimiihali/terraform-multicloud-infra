@@ -25,9 +25,9 @@ module "azure" {
 }
 
 module "confluent" {
-  source       = "../../modules/confluent"
-  cluster_name = var.confluent_cluster_name
+  source         = "../../modules/confluent"
+  cluster_name   = var.confluent_cluster_name
   environment_id = var.confluent_environment_id
-  cloud        = var.confluent_cloud
-  region       = var.confluent_region
+  cloud          = var.confluent_cloud
+  region         = var.confluent_region
 }
