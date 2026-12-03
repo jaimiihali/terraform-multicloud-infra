@@ -1,4 +1,4 @@
-
+```yaml
 name: Terraform Multi-Cloud CI/CD
 
 on:
@@ -22,7 +22,6 @@ permissions:
   contents: read
   id-token: write
 
-# Prevent older runs on the same branch from blocking newer runs.
 concurrency:
   group: terraform-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -73,7 +72,20 @@ jobs:
       - name: Terraform Format
         run: terraform fmt -check -recursive ../..
 
-      # AWS OIDC authentication
+      # DEBUG GITHUB OIDC CONTEXT
+      - name: Debug GitHub OIDC context
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          echo "Repository: $REPOSITORY"
+          echo "Event: $EVENT_NAME"
+          echo "Ref: $REF"
+          echo "Base branch: $BASE_REF"
+
+      # AWS OIDC AUTHENTICATION
       - name: Configure AWS OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -81,7 +93,7 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
           retry-max-attempts: 2
 
-      # Azure OIDC authentication
+      # AZURE OIDC AUTHENTICATION
       - name: Configure Azure OIDC
         uses: azure/login@v2
         with:
@@ -89,7 +101,7 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      # Terraform initialization
+      # TERRAFORM INITIALIZATION
       - name: Terraform Init
         run: |
           terraform init -input=false \
@@ -99,11 +111,11 @@ jobs:
             -backend-config="encrypt=true" \
             -backend-config="use_lockfile=true"
 
-      # Terraform validation
+      # TERRAFORM VALIDATION
       - name: Terraform Validate
         run: terraform validate
 
-      # Terraform plan
+      # TERRAFORM PLAN
       - name: Terraform Plan
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION }}
