@@ -22,18 +22,25 @@ permissions:
   contents: read
   id-token: write
 
+# Prevent older runs on the same branch from blocking newer runs.
 concurrency:
   group: terraform-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
+
+  # ==========================================
+  # 1. TERRAFORM PR VALIDATION AND PLAN
+  # ==========================================
 
   terraform-pr:
     name: Terraform PR - ${{ matrix.environment }}
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     strategy:
+      fail-fast: false
       matrix:
         include:
           - environment: dev
@@ -66,12 +73,15 @@ jobs:
       - name: Terraform Format
         run: terraform fmt -check -recursive ../..
 
+      # AWS OIDC authentication
       - name: Configure AWS OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+          retry-max-attempts: 2
 
+      # Azure OIDC authentication
       - name: Configure Azure OIDC
         uses: azure/login@v2
         with:
@@ -79,6 +89,7 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
+      # Terraform initialization
       - name: Terraform Init
         run: |
           terraform init -input=false \
@@ -88,30 +99,43 @@ jobs:
             -backend-config="encrypt=true" \
             -backend-config="use_lockfile=true"
 
+      # Terraform validation
       - name: Terraform Validate
         run: terraform validate
 
+      # Terraform plan
       - name: Terraform Plan
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION }}
           TF_VAR_aws_bucket_name: ${{ vars[matrix.bucket_var] }}
+
           TF_VAR_azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           TF_VAR_azure_resource_group: ${{ vars[matrix.resource_group_var] }}
           TF_VAR_azure_storage_account: ${{ vars[matrix.storage_var] }}
+
           TF_VAR_confluent_cluster_name: ${{ vars[matrix.cluster_var] }}
           TF_VAR_confluent_environment_id: ${{ vars.CONFLUENT_ENVIRONMENT_ID }}
+
           CONFLUENT_CLOUD_API_KEY: ${{ secrets.CONFLUENT_API_KEY }}
           CONFLUENT_CLOUD_API_SECRET: ${{ secrets.CONFLUENT_API_SECRET }}
+
           ARM_USE_OIDC: "true"
           ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
         run: terraform plan -input=false -no-color
+
+
+  # ==========================================
+  # 2. APPLY DEVELOPMENT
+  # ==========================================
 
   apply-dev:
     name: Apply Development
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment: dev
 
     defaults:
@@ -132,6 +156,7 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+          retry-max-attempts: 2
 
       - name: Configure Azure OIDC
         uses: azure/login@v2
@@ -153,23 +178,34 @@ jobs:
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION }}
           TF_VAR_aws_bucket_name: ${{ vars.AWS_BUCKET_NAME }}
+
           TF_VAR_azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           TF_VAR_azure_resource_group: ${{ vars.AZURE_RESOURCE_GROUP }}
           TF_VAR_azure_storage_account: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+
           TF_VAR_confluent_cluster_name: ${{ vars.CONFLUENT_CLUSTER_NAME }}
           TF_VAR_confluent_environment_id: ${{ vars.CONFLUENT_ENVIRONMENT_ID }}
+
           CONFLUENT_CLOUD_API_KEY: ${{ secrets.CONFLUENT_API_KEY }}
           CONFLUENT_CLOUD_API_SECRET: ${{ secrets.CONFLUENT_API_SECRET }}
+
           ARM_USE_OIDC: "true"
           ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
         run: terraform apply -auto-approve -input=false
+
+
+  # ==========================================
+  # 3. MANUAL PROMOTION TO TEST
+  # ==========================================
 
   promote-test:
     name: Manual Promotion to Test
     if: github.event_name == 'workflow_dispatch' && inputs.promote_to_test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     environment: test
 
     defaults:
@@ -190,6 +226,7 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION }}
+          retry-max-attempts: 2
 
       - name: Configure Azure OIDC
         uses: azure/login@v2
@@ -211,15 +248,20 @@ jobs:
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION }}
           TF_VAR_aws_bucket_name: ${{ vars.TEST_AWS_BUCKET_NAME }}
+
           TF_VAR_azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           TF_VAR_azure_resource_group: ${{ vars.TEST_AZURE_RESOURCE_GROUP }}
           TF_VAR_azure_storage_account: ${{ vars.TEST_AZURE_STORAGE_ACCOUNT }}
+
           TF_VAR_confluent_cluster_name: ${{ vars.TEST_CONFLUENT_CLUSTER_NAME }}
           TF_VAR_confluent_environment_id: ${{ vars.CONFLUENT_ENVIRONMENT_ID }}
+
           CONFLUENT_CLOUD_API_KEY: ${{ secrets.CONFLUENT_API_KEY }}
           CONFLUENT_CLOUD_API_SECRET: ${{ secrets.CONFLUENT_API_SECRET }}
+
           ARM_USE_OIDC: "true"
           ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
         run: terraform apply -auto-approve -input=false
