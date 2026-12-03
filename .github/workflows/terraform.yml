@@ -38,6 +38,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
+    permissions:
+      contents: read
+      id-token: write
+
     strategy:
       fail-fast: false
       matrix:
@@ -61,6 +65,7 @@ jobs:
         working-directory: environments/${{ matrix.environment }}
 
     steps:
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -69,11 +74,18 @@ jobs:
         with:
           terraform_version: 1.10.5
 
+      # ----------------------------------------
+      # TERRAFORM FORMAT
+      # ----------------------------------------
+
       - name: Terraform Format
         run: terraform fmt -check -recursive ../..
 
-      # DEBUG GITHUB OIDC CONTEXT
-      - name: Debug GitHub OIDC context
+      # ----------------------------------------
+      # DEBUG GITHUB CONTEXT
+      # ----------------------------------------
+
+      - name: Debug GitHub Context
         env:
           REPOSITORY: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
@@ -85,18 +97,67 @@ jobs:
           echo "Ref: $REF"
           echo "Base branch: $BASE_REF"
 
+      # ----------------------------------------
+      # DEBUG ACTUAL OIDC TOKEN CLAIMS
+      # ----------------------------------------
+
+      - name: Inspect GitHub OIDC Claims
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RESPONSE=$(curl --fail --silent --show-error \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+
+          TOKEN=$(python3 -c \
+            'import sys,json; print(json.load(sys.stdin)["value"])' \
+            <<< "$RESPONSE")
+
+          export OIDC_TOKEN="$TOKEN"
+
+          python3 - <<'PY'
+          import os
+          import json
+          import base64
+
+          token = os.environ["OIDC_TOKEN"]
+          payload = token.split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+
+          claims = json.loads(
+              base64.urlsafe_b64decode(payload)
+          )
+
+          print("========== GITHUB OIDC CLAIMS ==========")
+          print("ISSUER:", claims.get("iss"))
+          print("AUDIENCE:", claims.get("aud"))
+          print("SUBJECT:", claims.get("sub"))
+          print("REPOSITORY:", claims.get("repository"))
+          print("REF:", claims.get("ref"))
+          print("========================================")
+          PY
+
+      # ----------------------------------------
       # AWS OIDC AUTHENTICATION
+      # ----------------------------------------
+
       - name: Configure AWS OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          role-session-name: GitHubActionsTerraformPlan
           aws-region: ${{ vars.AWS_REGION }}
           retry-max-attempts: 2
 
       - name: Verify AWS Identity
-        run: aws sts get-caller-identity
+        run: |
+          aws sts get-caller-identity
 
+      # ----------------------------------------
       # AZURE OIDC AUTHENTICATION
+      # ----------------------------------------
+
       - name: Configure Azure OIDC
         uses: azure/login@v2
         with:
@@ -104,7 +165,10 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
+      # ----------------------------------------
       # TERRAFORM INITIALIZATION
+      # ----------------------------------------
+
       - name: Terraform Init
         run: |
           terraform init -input=false \
@@ -114,11 +178,17 @@ jobs:
             -backend-config="encrypt=true" \
             -backend-config="use_lockfile=true"
 
+      # ----------------------------------------
       # TERRAFORM VALIDATION
+      # ----------------------------------------
+
       - name: Terraform Validate
         run: terraform validate
 
+      # ----------------------------------------
       # TERRAFORM PLAN
+      # ----------------------------------------
+
       - name: Terraform Plan
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION }}
@@ -153,11 +223,16 @@ jobs:
     timeout-minutes: 20
     environment: dev
 
+    permissions:
+      contents: read
+      id-token: write
+
     defaults:
       run:
         working-directory: environments/dev
 
     steps:
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -167,10 +242,12 @@ jobs:
           terraform_version: 1.10.5
 
       # AWS OIDC
+
       - name: Configure AWS OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          role-session-name: GitHubActionsTerraformApplyDev
           aws-region: ${{ vars.AWS_REGION }}
           retry-max-attempts: 2
 
@@ -178,6 +255,7 @@ jobs:
         run: aws sts get-caller-identity
 
       # AZURE OIDC
+
       - name: Configure Azure OIDC
         uses: azure/login@v2
         with:
@@ -186,6 +264,7 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       # TERRAFORM INIT
+
       - name: Terraform Init
         run: |
           terraform init -input=false \
@@ -196,6 +275,7 @@ jobs:
             -backend-config="use_lockfile=true"
 
       # TERRAFORM APPLY
+
       - name: Terraform Apply
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION }}
@@ -225,16 +305,25 @@ jobs:
 
   promote-test:
     name: Manual Promotion to Test
-    if: github.event_name == 'workflow_dispatch' && inputs.promote_to_test && github.ref == 'refs/heads/main'
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.promote_to_test == true &&
+      github.ref == 'refs/heads/main'
+
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: test
+
+    permissions:
+      contents: read
+      id-token: write
 
     defaults:
       run:
         working-directory: environments/test
 
     steps:
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
@@ -244,10 +333,12 @@ jobs:
           terraform_version: 1.10.5
 
       # AWS OIDC
+
       - name: Configure AWS OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          role-session-name: GitHubActionsTerraformApplyTest
           aws-region: ${{ vars.AWS_REGION }}
           retry-max-attempts: 2
 
@@ -255,6 +346,7 @@ jobs:
         run: aws sts get-caller-identity
 
       # AZURE OIDC
+
       - name: Configure Azure OIDC
         uses: azure/login@v2
         with:
@@ -263,6 +355,7 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       # TERRAFORM INIT
+
       - name: Terraform Init
         run: |
           terraform init -input=false \
@@ -273,6 +366,7 @@ jobs:
             -backend-config="use_lockfile=true"
 
       # TERRAFORM APPLY TO TEST
+
       - name: Apply Test Infrastructure
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION }}
