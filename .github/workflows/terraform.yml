@@ -1,0 +1,390 @@
+
+name: Terraform Multi-Cloud CI/CD
+
+on:
+  pull_request:
+    branches:
+      - main
+
+  push:
+    branches:
+      - main
+
+  workflow_dispatch:
+    inputs:
+      promote_to_test:
+        description: Promote infrastructure to test
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: terraform-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+
+  # ==========================================
+  # 1. TERRAFORM PR VALIDATION AND PLAN
+  # ==========================================
+
+  terraform-pr:
+    name: Terraform PR - ${{ matrix.environment }}
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    permissions:
+      contents: read
+      id-token: write
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - environment: dev
+            state_key: dev
+            bucket_var: AWS_BUCKET_NAME
+            resource_group_var: AZURE_RESOURCE_GROUP
+            storage_var: AZURE_STORAGE_ACCOUNT
+            cluster_var: CONFLUENT_CLUSTER_NAME
+
+          - environment: test
+            state_key: test
+            bucket_var: TEST_AWS_BUCKET_NAME
+            resource_group_var: TEST_AZURE_RESOURCE_GROUP
+            storage_var: TEST_AZURE_STORAGE_ACCOUNT
+            cluster_var: TEST_CONFLUENT_CLUSTER_NAME
+
+    defaults:
+      run:
+        working-directory: environments/${{ matrix.environment }}
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+
+      # ----------------------------------------
+      # TERRAFORM FORMAT
+      # ----------------------------------------
+
+      - name: Terraform Format
+        run: terraform fmt -check -recursive ../..
+
+      # ----------------------------------------
+      # DEBUG GITHUB CONTEXT
+      # ----------------------------------------
+
+      - name: Debug GitHub Context
+        env:
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          echo "Repository: $REPOSITORY"
+          echo "Event: $EVENT_NAME"
+          echo "Ref: $REF"
+          echo "Base branch: $BASE_REF"
+
+      # ----------------------------------------
+      # DEBUG ACTUAL OIDC TOKEN CLAIMS
+      # ----------------------------------------
+
+      - name: Inspect GitHub OIDC Claims
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RESPONSE=$(curl --fail --silent --show-error \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com")
+
+          TOKEN=$(python3 -c \
+            'import sys,json; print(json.load(sys.stdin)["value"])' \
+            <<< "$RESPONSE")
+
+          export OIDC_TOKEN="$TOKEN"
+
+          python3 - <<'PY'
+          import os
+          import json
+          import base64
+
+          token = os.environ["OIDC_TOKEN"]
+          payload = token.split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+
+          claims = json.loads(
+              base64.urlsafe_b64decode(payload)
+          )
+
+          print("========== GITHUB OIDC CLAIMS ==========")
+          print("ISSUER:", claims.get("iss"))
+          print("AUDIENCE:", claims.get("aud"))
+          print("SUBJECT:", claims.get("sub"))
+          print("REPOSITORY:", claims.get("repository"))
+          print("REF:", claims.get("ref"))
+          print("========================================")
+          PY
+
+      # ----------------------------------------
+      # AWS OIDC AUTHENTICATION
+      # ----------------------------------------
+
+      - name: Configure AWS OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PLAN_ROLE_ARN }}
+          role-session-name: GitHubActionsTerraformPlan
+          aws-region: ${{ vars.AWS_REGION }}
+          retry-max-attempts: 2
+
+      - name: Verify AWS Identity
+        run: |
+          aws sts get-caller-identity
+
+      # ----------------------------------------
+      # AZURE OIDC AUTHENTICATION
+      # ----------------------------------------
+
+      - name: Configure Azure OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # ----------------------------------------
+      # TERRAFORM INITIALIZATION
+      # ----------------------------------------
+
+      - name: Terraform Init
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=${{ matrix.state_key }}/terraform.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      # ----------------------------------------
+      # TERRAFORM VALIDATION
+      # ----------------------------------------
+
+      - name: Terraform Validate
+        run: terraform validate
+
+      # ----------------------------------------
+      # TERRAFORM PLAN
+      # ----------------------------------------
+
+      - name: Terraform Plan
+        env:
+          TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+          TF_VAR_aws_bucket_name: ${{ vars[matrix.bucket_var] }}
+
+          TF_VAR_azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          TF_VAR_azure_resource_group: ${{ vars[matrix.resource_group_var] }}
+          TF_VAR_azure_storage_account: ${{ vars[matrix.storage_var] }}
+
+          TF_VAR_confluent_cluster_name: ${{ vars[matrix.cluster_var] }}
+          TF_VAR_confluent_environment_id: ${{ vars.CONFLUENT_ENVIRONMENT_ID }}
+
+          CONFLUENT_CLOUD_API_KEY: ${{ secrets.CONFLUENT_API_KEY }}
+          CONFLUENT_CLOUD_API_SECRET: ${{ secrets.CONFLUENT_API_SECRET }}
+
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+        run: terraform plan -input=false -no-color
+
+
+  # ==========================================
+  # 2. APPLY DEVELOPMENT AFTER MERGE
+  # ==========================================
+
+  apply-dev:
+    name: Apply Development
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: dev
+
+    permissions:
+      contents: read
+      id-token: write
+
+    defaults:
+      run:
+        working-directory: environments/dev
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+
+      # AWS OIDC
+
+      - name: Configure AWS OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          role-session-name: GitHubActionsTerraformApplyDev
+          aws-region: ${{ vars.AWS_REGION }}
+          retry-max-attempts: 2
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # AZURE OIDC
+
+      - name: Configure Azure OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # TERRAFORM INIT
+
+      - name: Terraform Init
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=dev/terraform.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      # TERRAFORM APPLY
+
+      - name: Terraform Apply
+        env:
+          TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+          TF_VAR_aws_bucket_name: ${{ vars.AWS_BUCKET_NAME }}
+
+          TF_VAR_azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          TF_VAR_azure_resource_group: ${{ vars.AZURE_RESOURCE_GROUP }}
+          TF_VAR_azure_storage_account: ${{ vars.AZURE_STORAGE_ACCOUNT }}
+
+          TF_VAR_confluent_cluster_name: ${{ vars.CONFLUENT_CLUSTER_NAME }}
+          TF_VAR_confluent_environment_id: ${{ vars.CONFLUENT_ENVIRONMENT_ID }}
+
+          CONFLUENT_CLOUD_API_KEY: ${{ secrets.CONFLUENT_API_KEY }}
+          CONFLUENT_CLOUD_API_SECRET: ${{ secrets.CONFLUENT_API_SECRET }}
+
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+        run: terraform apply -auto-approve -input=false
+
+
+  # ==========================================
+  # 3. MANUAL PROMOTION TO TEST
+  # ==========================================
+
+  promote-test:
+    name: Manual Promotion to Test
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.promote_to_test == true &&
+      github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: test
+
+    permissions:
+      contents: read
+      id-token: write
+
+    defaults:
+      run:
+        working-directory: environments/test
+
+    steps:
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+
+      # AWS OIDC
+
+      - name: Configure AWS OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_APPLY_ROLE_ARN }}
+          role-session-name: GitHubActionsTerraformApplyTest
+          aws-region: ${{ vars.AWS_REGION }}
+          retry-max-attempts: 2
+
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # AZURE OIDC
+
+      - name: Configure Azure OIDC
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # TERRAFORM INIT
+
+      - name: Terraform Init
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=test/terraform.tfstate" \
+            -backend-config="region=${{ vars.AWS_REGION }}" \
+            -backend-config="encrypt=true" \
+            -backend-config="use_lockfile=true"
+
+      # TERRAFORM APPLY TO TEST
+
+      - name: Apply Test Infrastructure
+        env:
+          TF_VAR_aws_region: ${{ vars.AWS_REGION }}
+          TF_VAR_aws_bucket_name: ${{ vars.TEST_AWS_BUCKET_NAME }}
+
+          TF_VAR_azure_subscription_id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+          TF_VAR_azure_resource_group: ${{ vars.TEST_AZURE_RESOURCE_GROUP }}
+          TF_VAR_azure_storage_account: ${{ vars.TEST_AZURE_STORAGE_ACCOUNT }}
+
+          TF_VAR_confluent_cluster_name: ${{ vars.TEST_CONFLUENT_CLUSTER_NAME }}
+          TF_VAR_confluent_environment_id: ${{ vars.CONFLUENT_ENVIRONMENT_ID }}
+
+          CONFLUENT_CLOUD_API_KEY: ${{ secrets.CONFLUENT_API_KEY }}
+          CONFLUENT_CLOUD_API_SECRET: ${{ secrets.CONFLUENT_API_SECRET }}
+
+          ARM_USE_OIDC: "true"
+          ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+          ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+        run: terraform apply -auto-approve -input=false
