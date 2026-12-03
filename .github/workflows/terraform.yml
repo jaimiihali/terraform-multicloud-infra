@@ -1,4 +1,4 @@
-```yaml
+
 name: Terraform Multi-Cloud CI/CD
 
 on:
@@ -24,7 +24,7 @@ permissions:
 
 concurrency:
   group: terraform-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
 
@@ -93,6 +93,9 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
           retry-max-attempts: 2
 
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
       # AZURE OIDC AUTHENTICATION
       - name: Configure Azure OIDC
         uses: azure/login@v2
@@ -140,12 +143,12 @@ jobs:
 
 
   # ==========================================
-  # 2. APPLY DEVELOPMENT
+  # 2. APPLY DEVELOPMENT AFTER MERGE
   # ==========================================
 
   apply-dev:
     name: Apply Development
-    if: github.event_name == 'push'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: dev
@@ -163,6 +166,7 @@ jobs:
         with:
           terraform_version: 1.10.5
 
+      # AWS OIDC
       - name: Configure AWS OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -170,6 +174,10 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
           retry-max-attempts: 2
 
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # AZURE OIDC
       - name: Configure Azure OIDC
         uses: azure/login@v2
         with:
@@ -177,6 +185,7 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
+      # TERRAFORM INIT
       - name: Terraform Init
         run: |
           terraform init -input=false \
@@ -186,6 +195,7 @@ jobs:
             -backend-config="encrypt=true" \
             -backend-config="use_lockfile=true"
 
+      # TERRAFORM APPLY
       - name: Terraform Apply
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION }}
@@ -215,7 +225,7 @@ jobs:
 
   promote-test:
     name: Manual Promotion to Test
-    if: github.event_name == 'workflow_dispatch' && inputs.promote_to_test
+    if: github.event_name == 'workflow_dispatch' && inputs.promote_to_test && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: test
@@ -233,6 +243,7 @@ jobs:
         with:
           terraform_version: 1.10.5
 
+      # AWS OIDC
       - name: Configure AWS OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -240,6 +251,10 @@ jobs:
           aws-region: ${{ vars.AWS_REGION }}
           retry-max-attempts: 2
 
+      - name: Verify AWS Identity
+        run: aws sts get-caller-identity
+
+      # AZURE OIDC
       - name: Configure Azure OIDC
         uses: azure/login@v2
         with:
@@ -247,6 +262,7 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
+      # TERRAFORM INIT
       - name: Terraform Init
         run: |
           terraform init -input=false \
@@ -256,6 +272,7 @@ jobs:
             -backend-config="encrypt=true" \
             -backend-config="use_lockfile=true"
 
+      # TERRAFORM APPLY TO TEST
       - name: Apply Test Infrastructure
         env:
           TF_VAR_aws_region: ${{ vars.AWS_REGION }}
